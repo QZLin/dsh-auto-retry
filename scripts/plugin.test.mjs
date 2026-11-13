@@ -532,3 +532,89 @@ test('always retry policy does not display a bounded retry-code list', () => {
   const source = readFileSync(new URL('../src/client/index.tsx', import.meta.url), 'utf8')
   assert.match(source, /policy\?\.mode === 'always'\s*\? \[t\('builtInAnyFailure'\)\]/)
 })
+
+test('non-transient turn failures skip automatic continuation', { concurrency: false }, async () => {
+  await withFakeTimers(async () => {
+    const fixture = createFixture({ mainAgent: { continueDelayMs: 100 } })
+    try {
+      const agent = createAgent('tool-activation-failure')
+      fixture.liveAgents.set(agent.id, agent)
+      fixture.listeners.get('session/event')[0](agent.session, {
+        type: 'turn/end',
+        data: { turn: 1, reason: { kind: 'error', error: { code: 'TOOL_ACTIVATION_FAILED' } } },
+      })
+      mock.timers.tick(1_000)
+      assert.equal(agent.followups.length, 0)
+    } finally {
+      await fixture.dispose()
+    }
+  })
+})
+
+test('a throwing cancel during watchdog recovery does not escape the timer', { concurrency: false }, async () => {
+  await withFakeTimers(async () => {
+    const agent = createAgent('watchdog-cancel-throws')
+    agent.status = 'running'
+    agent.cancel = () => { throw new Error('queue write failed') }
+    const fixture = createFixture({
+      mainAgent: { idleWatchdog: true, idleTimeoutMs: 100 },
+      runningAgents: [agent],
+    })
+    try {
+      fixture.liveAgents.set(agent.id, agent)
+      assert.doesNotThrow(() => mock.timers.tick(100))
+      assert.equal(fixture.warnings.length, 2)
+      assert.match(String(fixture.warnings[1][0]), /看门狗取消请求失败/)
+    } finally {
+      await fixture.dispose()
+    }
+  })
+})
+
+test('legacy rule lists gain the newer failure codes from the shipped defaults', { concurrency: false }, async () => {
+  await withFakeTimers(async () => {
+    const fixture = createFixture({
+      rules: [{ code: 'RATE_LIMIT', enabled: true, maxRetries: 1 }],
+    })
+    try {
+      const agent = createAgent('legacy-rules')
+      const handler = fixture.listeners.get('agent/request-error')[0]
+      const pending = handler({
+        agent,
+        turn: 1,
+        step: 1,
+        provider: 'mock',
+        failure: { code: 'STREAM_CLOSED', message: 'stream closed' },
+        signal: new AbortController().signal,
+      }, async () => undefined)
+      mock.timers.tick(1_000)
+      assert.deepEqual(await pending, { kind: 'retry' })
+      assert.equal(agent.events[0].type, 'llm/retry')
+      assert.equal(agent.events[0].data.failure.code, 'STREAM_CLOSED')
+    } finally {
+      await fixture.dispose()
+    }
+  })
+})
+
+test('an explicitly empty rule list disables supplemental retries', { concurrency: false }, async () => {
+  await withFakeTimers(async () => {
+    const fixture = createFixture({ rules: [] })
+    try {
+      const agent = createAgent('empty-rules')
+      const handler = fixture.listeners.get('agent/request-error')[0]
+      const result = await handler({
+        agent,
+        turn: 1,
+        step: 1,
+        provider: 'mock',
+        failure: { code: 'STREAM_CLOSED', message: 'stream closed' },
+        signal: new AbortController().signal,
+      }, async () => undefined)
+      assert.equal(result, undefined)
+      assert.equal(agent.events.length, 0)
+    } finally {
+      await fixture.dispose()
+    }
+  })
+})

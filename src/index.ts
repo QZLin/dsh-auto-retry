@@ -140,17 +140,32 @@ function unwrapDeep<T>(value: unknown): T {
  * 二、配置 schema（所有叶子字段 .volatile()：设置页只允许写 volatile 路径）
  * ============================================================ */
 
-/** 触发情况默认清单（顺序固定，client UI 按此顺序渲染） */
+/**
+ * 触发情况默认清单（顺序固定，client UI 按此顺序渲染）。
+ * 码表对齐 dsh 0.2.2 的 `LLM_FAILURE_CODES`：其中带 `retryChoice` 标记的
+ * 瞬时失败（RATE_LIMIT / SERVER / TIMEOUT / EMPTY_RESPONSE / MALFORMED_RESPONSE /
+ * STREAM_CLOSED / TRANSPORT）默认开启；QUOTA 需人工处理，默认关闭但保留入口。
+ */
 const DEFAULT_RULES: RetryRule[] = [
   { code: 'RATE_LIMIT', enabled: true, maxRetries: 2 },
+  { code: 'QUOTA', enabled: false, maxRetries: 1 },
   { code: 'SERVER', enabled: true, maxRetries: 2 },
   { code: 'TIMEOUT', enabled: true, maxRetries: 2 },
   { code: 'EMPTY_RESPONSE', enabled: true, maxRetries: 1 },
+  { code: 'MALFORMED_RESPONSE', enabled: true, maxRetries: 2 },
+  { code: 'STREAM_CLOSED', enabled: true, maxRetries: 2 },
   { code: 'TRANSPORT', enabled: true, maxRetries: 3 },
   { code: 'UNKNOWN', enabled: true, maxRetries: 2 },
   { code: 'HTTP_4XX', enabled: false, maxRetries: 1 },
   { code: 'ABORTED', enabled: false, maxRetries: 1 },
 ]
+
+/**
+ * 回合终局错误码中「重发也不会成功」的一类：自动继续只会白烧熔断额度。
+ * dsh 0.2.2 起 turn/end 的 error.code 可能是 TOOL_ACTIVATION_FAILED
+ * （工具条件激活失败，属配置/环境问题），此时不排定自动继续。
+ */
+const NON_TRANSIENT_TURN_CODES = new Set(['TOOL_ACTIVATION_FAILED'])
 
 /** 单条规则 schema */
 const ruleSchema = Schema.object({
@@ -158,6 +173,22 @@ const ruleSchema = Schema.object({
   enabled: Schema.boolean().default(false),
   maxRetries: Schema.number().step(1).min(0).max(20).default(1),
 })
+
+/**
+ * 合并默认规则：老配置里没有的码（新版本新增的）按出厂默认补进来，升级即生效，
+ * 与 client 端 normalizeConfig 的补全逻辑保持一致。空数组视为用户显式关闭全部
+ * 补充重试，不做补全。
+ */
+function mergeDefaultRules(rules: RetryRule[] | undefined): RetryRule[] {
+  const list = Array.isArray(rules) ? rules : []
+  if (list.length === 0) return []
+  const known = new Set(list.map((rule) => rule?.code))
+  const merged = [...list]
+  for (const definition of DEFAULT_RULES) {
+    if (!known.has(definition.code)) merged.push({ ...definition })
+  }
+  return merged
+}
 
 /** 插件配置 schema。
  *  volatile 规则：volatile 字段必须是固定对象路径上的叶子，叶子不能再嵌套在 volatile 容器里。
@@ -214,7 +245,11 @@ export function apply(ctx: any, config: unknown): void {
   const agents = ctx.agents
 
   // 配置读取入口：每次使用时解包一次，保证拿到 volatile 热更新后的最新值
-  const cfg = () => unwrapDeep<HostConfig>(config)
+  const cfg = () => {
+    const conf = unwrapDeep<HostConfig>(config)
+    conf.rules = mergeDefaultRules(conf.rules)
+    return conf
+  }
 
   /* ---------- 运行时状态 ---------- */
 
@@ -233,6 +268,10 @@ export function apply(ctx: any, config: unknown): void {
   let disposed = false
   // 看门狗定时器：sessionId → timer 与使用的阈值。
   const watchdogTimers = new Map<string, { timer: ReturnType<typeof setTimeout>; timeoutMs: number }>()
+  // 等待中的补充重试：sessionId → Set<AbortController>，供用户手动停止
+  const pendingRetryWaits = new Map<string, Set<AbortController>>()
+  // 用户主动停止后抑制本次失败触发的自动继续；用户下次发言、回合成功或 agent 销毁时清除
+  const suppressedSessions = new Set<string>()
 
   /* ---------- 通用工具 ---------- */
 
@@ -275,11 +314,31 @@ export function apply(ctx: any, config: unknown): void {
     if (!disposed) notifyOnly({ ts: Date.now(), kind: 'continue-cancelled', sessionId })
   }
 
+  /** 取消某会话等待中的补充重试；广播 retry-cancelled 让 UI 移除横幅 */
+  function cancelPendingRetry(sessionId: string): void {
+    const waits = pendingRetryWaits.get(sessionId)
+    if (!waits) return
+    pendingRetryWaits.delete(sessionId)
+    for (const controller of waits) {
+      try { controller.abort(new Error('auto-retry: user stopped')) } catch { /* ignore */ }
+    }
+    if (!disposed) notifyOnly({ ts: Date.now(), kind: 'retry-cancelled', sessionId })
+  }
+
+  /** 用户主动停止某会话的自动恢复：取消等待中的重试与待发继续，并抑制本次失败后的自动继续 */
+  function stopSession(sessionId: string): void {
+    const hasPending = pendingRetryWaits.has(sessionId) || pendingContinues.has(sessionId)
+    if (hasPending) suppressedSessions.add(sessionId)
+    cancelPendingContinue(sessionId)
+    cancelPendingRetry(sessionId)
+  }
+
   /** Cancel a pending continuation when user input enters the durable inbox. */
   function cancelPendingContinueOnUserMessage(sessionId: string, event: SessionEventLike): void {
     if (event.type !== 'agent/inbox/spliced' || !Array.isArray(event.data?.inserted)) return
     if (event.data.inserted.some((message: UserMessageLike) => message?.source?.kind === 'user')) {
       cancelPendingContinue(sessionId)
+      suppressedSessions.delete(sessionId)
     }
   }
 
@@ -300,7 +359,7 @@ export function apply(ctx: any, config: unknown): void {
    */
   interface StatEvent {
     ts: number
-    kind: 'retry' | 'continue' | 'watchdog' | 'turn-end' | 'continue-scheduled' | 'continue-cancelled' | 'fuse-stopped'
+    kind: 'retry' | 'continue' | 'watchdog' | 'turn-end' | 'continue-scheduled' | 'continue-cancelled' | 'fuse-stopped' | 'retry-cancelled'
     sessionId: string
     turn?: number
     provider?: string
@@ -519,7 +578,18 @@ export function apply(ctx: any, config: unknown): void {
       log.info('计划补充重试：%s（链内第 %d 次，%s 预算已用 %d/%d），%d ms 后重发', code, attempt, rule.code, used + 1, rule.maxRetries, delayMs)
 
       // 等待期间被取消 → 放弃接管，失败走终局（可能由自动继续层接手）
-      if (!await cancellableDelay(delayMs, payload.signal, lifetime.signal)) {
+      const waitController = new AbortController()
+      const waits = pendingRetryWaits.get(sessionId) ?? new Set<AbortController>()
+      pendingRetryWaits.set(sessionId, waits)
+      waits.add(waitController)
+      let waitResult: boolean
+      try {
+        waitResult = await cancellableDelay(delayMs, payload.signal, lifetime.signal, waitController.signal)
+      } finally {
+        waits.delete(waitController)
+        if (waits.size === 0) pendingRetryWaits.delete(sessionId)
+      }
+      if (!waitResult) {
         abandoned = true
         return undefined
       }
@@ -618,11 +688,18 @@ export function apply(ctx: any, config: unknown): void {
     if (reason.kind === 'completed') {
       // 回合成功：清熔断计数。
       continueStreaks.set(sessionId, 0)
+      suppressedSessions.delete(sessionId)
       return
     }
 
     if (reason.kind === 'error') {
-      scheduleContinue(sessionId, reason.error?.code, event.data?.turn)
+      const code = reason.error?.code
+      // 非瞬时失败（如工具激活失败）重发也不会成功，直接跳过自动继续，避免白烧熔断额度。
+      if (typeof code === 'string' && NON_TRANSIENT_TURN_CODES.has(code)) {
+        log.info('会话 %s 回合失败（%s）属非瞬时错误，跳过自动继续', sessionId.slice(0, 8), code)
+        return
+      }
+      scheduleContinue(sessionId, code, event.data?.turn)
       return
     }
 
@@ -659,6 +736,7 @@ export function apply(ctx: any, config: unknown): void {
    * 防御：总开关/子开关/熔断/重复排队/到期时状态复核，全部通过才发送。
    */
   function scheduleContinue(sessionId: string, errorCode: string | undefined, turn?: number): void {
+    if (suppressedSessions.has(sessionId)) return
     // 仅主智能体（子智能体 one-shot 不可继续；continuable 由主智能体接手）
     const agent = agents.get(sessionId)
     if (!agent || isSubagent(agent)) return
@@ -718,7 +796,10 @@ export function apply(ctx: any, config: unknown): void {
    * 第 3 层：无响应看门狗（agent/status + agent/assistant-stream）
    * ============================================================ */
   ctx.on('agent/inbox/inserted', (payload: { agent: AgentLike; message: UserMessageLike }) => {
-    if (payload.message?.source?.kind === 'user') cancelPendingContinue(payload.agent.id)
+    if (payload.message?.source?.kind === 'user') {
+      cancelPendingContinue(payload.agent.id)
+      suppressedSessions.delete(payload.agent.id)
+    }
   })
 
   /** Track one active main agent and arm its watchdog when current config allows it. */
@@ -769,7 +850,13 @@ export function apply(ctx: any, config: unknown): void {
       if (!agent || agent.status !== 'running') return
       log.warn('会话 %s 超过 %d ms 无任何活动，主动取消当前请求以触发恢复', sessionId.slice(0, 8), timeoutMs)
       recordStat({ ts: Date.now(), kind: 'watchdog', sessionId, code: 'IDLE_TIMEOUT', source: 'supplemental', outcome: `idle>${timeoutMs}ms` })
-      agent.cancel({ kind: 'hook', reason: 'auto-retry: idle watchdog' }, { keepInbox: true })
+      try {
+        // dsh 0.2.2 起 cancel() 的队列写入失败会向调用方抛出；定时器回调里必须自行兜住，
+        // 否则会变成宿主进程的未捕获异常。
+        agent.cancel({ kind: 'hook', reason: 'auto-retry: idle watchdog' }, { keepInbox: true })
+      } catch (error) {
+        log.warn('看门狗取消请求失败（会话 %s）：%o', sessionId.slice(0, 8), error)
+      }
     }, timeoutMs)
     watchdogTimers.set(sessionId, { timer, timeoutMs })
   }
@@ -813,6 +900,11 @@ export function apply(ctx: any, config: unknown): void {
     continueStreaks.delete(sessionId)
     sessionModels.delete(sessionId)
     clearRetryBucketsOfSession(sessionId)
+    suppressedSessions.delete(sessionId)
+    for (const controller of pendingRetryWaits.get(sessionId) ?? []) {
+      try { controller.abort(new Error('auto-retry: agent disposed')) } catch { /* ignore */ }
+    }
+    pendingRetryWaits.delete(sessionId)
   })
 
   /* ============================================================
@@ -906,13 +998,28 @@ export function apply(ctx: any, config: unknown): void {
       res.writeHead(status, { 'content-type': 'application/json; charset=utf-8' })
       res.end(JSON.stringify(body))
     }
+    /** 读取 JSON 请求体（仅用于停止端点） */
+    const readJsonBody = async (req: any): Promise<any> => {
+      const chunks: Buffer[] = []
+      for await (const chunk of req) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
+      if (chunks.length === 0) return {}
+      return JSON.parse(Buffer.concat(chunks).toString('utf8'))
+    }
     // 统计查询端点
     const disposeStats = scope.webServer.register({
       kind: 'prefix',
       path: '/auto-retry',
-      handler: async (req: { url?: string }, res: any) => {
+      handler: async (req: any, res: any) => {
         try {
           const url = new URL(req.url ?? '/', 'http://localhost')
+          if (req.method === 'POST' && url.pathname === '/auto-retry/api/stop') {
+            const body = await readJsonBody(req)
+            const sessionId = typeof body?.sessionId === 'string' ? body.sessionId : ''
+            if (!sessionId) { sendJson(res, 400, { error: 'sessionId required' }); return }
+            stopSession(sessionId)
+            sendJson(res, 200, { ok: true })
+            return
+          }
           if (url.pathname === '/auto-retry/api/stats') {
             const days = Number(url.searchParams.get('days') ?? '7')
             sendJson(res, 200, buildStatsReport(Number.isFinite(days) ? days : 7))
@@ -958,6 +1065,13 @@ export function apply(ctx: any, config: unknown): void {
       pendingContinues.clear()
       retryBuckets.clear()
       continueStreaks.clear()
+      for (const waits of pendingRetryWaits.values()) {
+        for (const controller of waits) {
+          try { controller.abort(new Error('auto-retry plugin disposed')) } catch { /* ignore */ }
+        }
+      }
+      pendingRetryWaits.clear()
+      suppressedSessions.clear()
       if (statsFlushTimer) clearTimeout(statsFlushTimer)
       statsFlushTimer = undefined
       // 关闭全部 SSE 连接
