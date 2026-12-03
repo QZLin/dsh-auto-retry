@@ -1,0 +1,22 @@
+# Raises this bundle to each new dsh release and runs build, typecheck, test and a
+# boot check. The result arrives as a pull request; a failing check leaves a draft
+# one for the maintainer to repair. The Action consults no model, and it never
+# raises `engines.dsh` — a release the declared range does not admit gains an
+# `|| ^<release>` branch. Enable Settings → Actions → General → Allow GitHub
+# Actions to create and approve pull requests, or the pull request call fails
+# with HTTP 403. docs: https://github.com/QZLin/dsh-migrate-bot
+
+name: dsh-migrate
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+  pull-requests: write
+
+jobs:
+  dsh-migrate:
+    uses: QZLin/dsh-migrate-bot/.github/workflows/migrate.yml@v3
+    secrets: inherit
