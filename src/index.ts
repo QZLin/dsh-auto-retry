@@ -18,6 +18,8 @@ import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 import Schema from '@deepseek-ai/schemastery'
+import { recoverResourceStream } from './resource-recovery'
+export { recoverResourceStream, detachResourceRequest, isResourceConflict } from './resource-recovery'
 
 const mkdir = promisify(mkdirAsync)
 const rename = promisify(renameAsync)
@@ -95,10 +97,12 @@ interface Volatile<T> {
 interface HostConfig {
   enabled: boolean
   notify: boolean
+  resourceRecovery: boolean
   rules: RetryRule[]
   mainAgent: {
     requestRetry: boolean
     autoContinue: boolean
+    resumeGoalOnRetry: boolean
     continueDelayMs: number
     maxConsecutive: number
     continueMessage: string
@@ -199,12 +203,14 @@ export const Config = Schema.object({
   enabled: Schema.boolean().default(true).volatile(),
   // 实时通知：重试/继续/看门狗事件推送到 Web UI 右上角弹窗
   notify: Schema.boolean().default(true).volatile(),
+  resourceRecovery: Schema.boolean().default(false).volatile(),
   // 触发情况清单（client 端整组读写）
   rules: Schema.array(ruleSchema).default(DEFAULT_RULES).volatile(),
   // 主智能体（整组 volatile）
   mainAgent: Schema.object({
     requestRetry: Schema.boolean().default(true),
     autoContinue: Schema.boolean().default(true),
+    resumeGoalOnRetry: Schema.boolean().default(false),
     continueDelayMs: Schema.number().step(1).min(0).max(600_000).default(5_000),
     maxConsecutive: Schema.number().step(1).min(1).max(50).default(5),
     continueMessage: Schema.string().default('继续'),
@@ -233,8 +239,8 @@ export const Config = Schema.object({
 
 export const name = 'auto-retry'
 
-/** 依赖服务：agents 注册表（followup / cancel / status 判定都需要它） */
-export const inject = ['agents']
+/** 依赖服务：agents 注册表，以及资源恢复重放所需的 llm 服务。 */
+export const inject = ['agents', 'llm']
 
 /**
  * 插件入口。注册三层能力的全部事件监听；所有运行时状态（计数桶、
@@ -243,6 +249,20 @@ export const inject = ['agents']
 export function apply(ctx: any, config: unknown): void {
   const log = ctx.logger('auto-retry')
   const agents = ctx.agents
+  // Goal 服务可选：旧版宿主没有该服务时保持原有重试行为。
+  type GoalView = { id: string; revision: number; phase: string; activation?: string }
+  const runningGoals = new Map<string, GoalView>()
+  let goalService: any
+  ctx.inject(['goals'], (scope: any) => {
+    goalService = scope.goals
+    scope.effect(() => () => { goalService = undefined })
+  })
+  const readGoal = (agent: AgentLike): GoalView | undefined => goalService?.get(agent)
+  ctx.on('goal/changed', ({ agent, change }: any) => {
+    // 用户运行中暂停、修改/完成/替换目标均撤销本次恢复资格。
+    if (change.operation !== 'pause' || agent.status === 'running' || pendingContinues.has(agent.id)) runningGoals.delete(agent.id)
+  })
+  ctx.on('agent/disposed', ({ agent }: any) => runningGoals.delete(agent.id))
 
   // 配置读取入口：每次使用时解包一次，保证拿到 volatile 热更新后的最新值
   const cfg = () => {
@@ -250,6 +270,17 @@ export function apply(ctx: any, config: unknown): void {
     conf.rules = mergeDefaultRules(conf.rules)
     return conf
   }
+
+  // Nested calls go through the public service, but must not start another recovery budget.
+  const recoveryCalls = new WeakSet<object>()
+  ctx.on('llm/stream', (options: any, next: () => AsyncIterable<any>) => {
+    const conf = cfg()
+    if (!conf.enabled || !conf.resourceRecovery || recoveryCalls.has(options) || !ctx.llm) return next()
+    return recoverResourceStream(options, next, (copy) => {
+      recoveryCalls.add(copy)
+      return ctx.llm.stream(copy)
+    })
+  })
 
   /* ---------- 运行时状态 ---------- */
 
@@ -515,6 +546,7 @@ export function apply(ctx: any, config: unknown): void {
 
       const failure = payload.failure ?? {}
       const code = failure.code ?? 'UNKNOWN'
+      if (code === 'UPSTREAM_RESOURCE_CONFLICT') return delegate()
       const rule = matchRule(conf.rules, code)
       // 无规则 / 未勾选 / 次数为 0 → 委托下游
       if (!rule || !rule.enabled || rule.maxRetries <= 0) return delegate()
@@ -756,6 +788,14 @@ export function apply(ctx: any, config: unknown): void {
     // 已有排定任务时不重复排队
     if (pendingContinues.has(sessionId)) return
 
+    // 只恢复本次失败前仍在运行的目标，不恢复原本就暂停的目标。
+    let retryGoal: GoalView | undefined
+    try {
+      const current = readGoal(agent)
+      retryGoal = runningGoals.get(sessionId) ?? (current?.phase === 'active' && current.activation === 'armed' ? current : undefined)
+    } catch (error) {
+      log.warn('读取 Goal 失败，继续使用普通自动继续：%o', error)
+    }
     const delayMs = conf.mainAgent.continueDelayMs
     const timer = setTimeout(async () => {
       pendingContinues.delete(sessionId)
@@ -772,6 +812,19 @@ export function apply(ctx: any, config: unknown): void {
         const nextStreak = (continueStreaks.get(sessionId) ?? 0) + 1
         continueStreaks.set(sessionId, nextStreak)
         const message = buildUserMessage(now.mainAgent.continueMessage)
+        if (now.mainAgent.resumeGoalOnRetry && retryGoal && errorCode !== 'MAX_TOKENS') {
+          try {
+            const goal = readGoal(live)
+            const unchanged = goal?.id === retryGoal.id && (
+              (goal.phase === 'active' && goal.activation === 'disarmed' && goal.revision === retryGoal.revision) ||
+              (goal.phase === 'paused' && goal.revision === retryGoal.revision + 1 && runningGoals.get(sessionId)?.id === retryGoal.id)
+            )
+            if (unchanged) goalService.resume(live, { id: goal!.id, revision: goal!.revision })
+          } catch (error) {
+            // 预算耗尽、版本冲突或服务不可用不应阻断原有的回合重试。
+            log.warn('自动恢复 Goal 失败，继续使用普通自动继续：%o', error)
+          }
+        }
         live.followup(message)
         recordStat({
           ts: Date.now(),
@@ -805,6 +858,14 @@ export function apply(ctx: any, config: unknown): void {
   /** Track one active main agent and arm its watchdog when current config allows it. */
   function trackRunningAgent(agent: AgentLike): void {
     if (isSubagent(agent) || agent.status !== 'running') return
+    try {
+      const goal = readGoal(agent)
+      if (goal?.phase === 'active' && goal.activation === 'armed') runningGoals.set(agent.id, { ...goal })
+      else runningGoals.delete(agent.id)
+    } catch (error) {
+      runningGoals.delete(agent.id)
+      log.warn('读取运行中 Goal 失败：%o', error)
+    }
     runningAgents.set(agent.id, agent)
     const conf = cfg()
     if (conf.enabled && conf.mainAgent.idleWatchdog) armWatchdog(agent.id)
@@ -824,12 +885,8 @@ export function apply(ctx: any, config: unknown): void {
       disarmWatchdog(agent.id)
       return
     }
-    // running：记录主智能体，供后续配置热更新时同步启停看门狗。
-    if (isSubagent(agent)) return
-    runningAgents.set(agent.id, agent)
-    const conf = cfg()
-    if (!conf.enabled || !conf.mainAgent.idleWatchdog) return
-    armWatchdog(agent.id)
+    // running：同步记录 Goal 与看门狗状态。
+    trackRunningAgent(agent)
   })
 
   /** 流帧也是活动信号（覆盖长思考期没有 durable 事件的场景） */

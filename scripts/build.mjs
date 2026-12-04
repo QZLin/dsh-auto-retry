@@ -2,7 +2,7 @@
  * dsh-auto-retry 构建脚本
  *
  * 产物两份（均已提交 git，安装方无需构建）：
- *   1. lib/index.js  —— host 半：仅 TS→JS 转译，不打包（import 交给 Node 解析）
+ *   1. lib/index.js  —— host 半：仅 TS→JS 打包本地模块，第三方依赖 external（import 交给 Node 解析）
  *   2. lib/client.js —— client 半：esbuild 打包成 dsh 浏览器模块格式
  *      （window.__ModuleLoader__.load + CJS 工厂；react 与 dsh-client-* 走模块表 external）
  */
@@ -19,11 +19,12 @@ mkdirSync(libDir, { recursive: true })
 const { version } = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
 const clientDefine = { '__DSHAR_VERSION__': JSON.stringify(version) }
 
-// ---------- host 半：转译，不打包 ----------
+// ---------- host 半：打包本地模块，第三方依赖 external ----------
 await build({
   entryPoints: [join(root, 'src/index.ts')],
   outfile: join(libDir, 'index.js'),
-  bundle: false,
+  bundle: true,
+  packages: 'external',
   format: 'esm',
   platform: 'node',
   target: 'node22',

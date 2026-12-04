@@ -15,11 +15,13 @@ interface RetryRule {
 /** 与 DESIGN.md §3 对齐的 client 配置形状。 */
 interface AutoRetryConfig {
   enabled: boolean
+  resourceRecovery: boolean
   notify: boolean
   rules: RetryRule[]
   mainAgent: {
     requestRetry: boolean
     autoContinue: boolean
+    resumeGoalOnRetry: boolean
     continueDelayMs: number
     maxConsecutive: number
     continueMessage: string
@@ -197,11 +199,13 @@ const RULE_DEFINITIONS = [
 /** 配置缺省值，供加载中、缺字段或旧配置防御式渲染。 */
 const DEFAULT_CONFIG: AutoRetryConfig = {
   enabled: true,
+  resourceRecovery: false,
   notify: true,
   rules: RULE_DEFINITIONS.map((rule) => ({ ...rule })),
   mainAgent: {
     requestRetry: true,
     autoContinue: true,
+    resumeGoalOnRetry: false,
     continueDelayMs: 5000,
     maxConsecutive: 5,
     continueMessage: '继续',
@@ -229,6 +233,8 @@ const ZH: Record<string, unknown> = {
   layerWatchdog: '无响应看门狗：长时间没有流输出或事件时取消请求并自动继续。',
   enabled: '启用自动重试',
   enabledDesc: '开：插件按下方配置自动重试、自动继续并推送通知。关：插件完全停止工作（dsh 内置重试不受影响）。',
+  resourceRecovery: '上游资源漂移恢复（高级）',
+  resourceRecoveryDesc: '默认关闭；仅明确资源冲突且未输出时清理发送副本，最多追加两次调用，可能重复计费。',
   notify: '实时通知',
   notifyDesc: '开：每次重试/继续/看门狗触发，界面右上角实时弹窗。关：静默执行，只在数据看板里留痕。',
   unavailable: '插件未启用或不可写',
@@ -239,6 +245,8 @@ const ZH: Record<string, unknown> = {
   advanced: '高级',
   requestRetry: '请求级补充重试',
   requestRetryDesc: '开：下方勾选的情况在内置重试耗尽或不覆盖时，为主智能体的请求追加重试。关：主智能体只靠内置重试。',
+  resumeGoalOnRetry: '重试时恢复 Goal',
+  resumeGoalOnRetryDesc: '开：自动继续时恢复本次错误停止的 Goal。不会恢复原本暂停、已完成或被修改的目标；需要宿主支持 Goal 服务。默认关闭。',
   autoContinue: '回合级自动继续',
   autoContinueDesc: '开：回合彻底失败（重试穷尽、无可用模型等）后延迟 N 秒自动发"继续"开新回合。关：失败后保持停止，等你手动处理。你手动停止的回合永不自动继续。',
   continueDelay: '继续前延迟',
@@ -546,9 +554,13 @@ const EN: Record<string, unknown> = {
   tooltipContinueOnMaxTokens: 'Automatically continue when output is truncated by max-tokens. Consecutive truncations count toward the fuse limit to prevent endless writing.',
   tooltipSubAgentRetry: 'Request failures from sub-agents (derived by subagent tools) also use the supplemental retry rules. The main agent receives the failure result and handles it, so auto-continue is not provided.',
   enabledDesc: 'On: the plugin retries, continues and notifies per the configuration below. Off: the plugin is fully inactive (built-in dsh retry is unaffected).',
+  resourceRecovery: 'Upstream resource recovery (advanced)',
+  resourceRecoveryDesc: 'Off by default. Replay only explicit routing conflicts before output, using detached history. At most two extra calls; additional charges may apply.',
   notify: 'Live notifications',
   notifyDesc: 'On: every retry/continue/watchdog event pops up in the top-right corner. Off: silent execution, only recorded in the dashboard.',
   requestRetryDesc: 'On: selected failures get supplemental retries for the main agent after built-in retry is exhausted or not applicable. Off: main agent relies on built-in retry only.',
+  resumeGoalOnRetry: 'Resume Goal on retry',
+  resumeGoalOnRetryDesc: 'Resume the Goal stopped by this failure when auto-continuing. Previously paused, completed or changed goals are not resumed. Requires host Goal support. Off by default.',
   autoContinueDesc: 'On: after a turn fails for good (retries exhausted, no adapter, ...), wait N seconds and auto-send "continue". Off: the session stays stopped until you act. Manually stopped turns never auto-continue.',
   continueDelayHint: 'Seconds to wait before an automatic continuation. E.g. 5: the continuation fires 5s after a failed turn; sending a message during that window skips it. (Allowed: 0–600 seconds)',
   maxConsecutiveHint: 'Stop auto-continuing after this many consecutive failures (prevents infinite loops when the network is fully down); a successful turn resets the count. E.g. 5: pause after 5 straight failures. (Allowed: integer 1–50)',
@@ -725,6 +737,7 @@ function normalizeConfig(value: AutoRetryConfig | undefined): AutoRetryConfig {
   })
   return {
     enabled: typeof source.enabled === 'boolean' ? source.enabled : DEFAULT_CONFIG.enabled,
+    resourceRecovery: source.resourceRecovery === true,
     notify: typeof source.notify === 'boolean' ? source.notify : DEFAULT_CONFIG.notify,
     rules,
     mainAgent: {
@@ -735,6 +748,7 @@ function normalizeConfig(value: AutoRetryConfig | undefined): AutoRetryConfig {
       continueMessage: typeof source.mainAgent?.continueMessage === 'string' ? source.mainAgent.continueMessage : DEFAULT_CONFIG.mainAgent.continueMessage,
       idleWatchdog: typeof source.mainAgent?.idleWatchdog === 'boolean' ? source.mainAgent.idleWatchdog : DEFAULT_CONFIG.mainAgent.idleWatchdog,
       idleTimeoutMs: clampInteger(source.mainAgent?.idleTimeoutMs, 30000, 600000, DEFAULT_CONFIG.mainAgent.idleTimeoutMs),
+      resumeGoalOnRetry: typeof source.mainAgent?.resumeGoalOnRetry === 'boolean' ? source.mainAgent.resumeGoalOnRetry : DEFAULT_CONFIG.mainAgent.resumeGoalOnRetry,
       continueOnMaxTokens: typeof source.mainAgent?.continueOnMaxTokens === 'boolean' ? source.mainAgent.continueOnMaxTokens : DEFAULT_CONFIG.mainAgent.continueOnMaxTokens,
     },
     subAgent: {
@@ -1588,6 +1602,7 @@ function AutoRetrySection({ t, form, describe }: { t: (key: string) => string; f
       // 固定到草稿开始编辑时读到的 revision，避免覆盖编辑期间来自其他客户端的变更。
       const ok = await form.mutate([
         { op: 'set', path: ['enabled'], value: draft.enabled },
+        { op: 'set', path: ['resourceRecovery'], value: draft.resourceRecovery },
         { op: 'set', path: ['notify'], value: draft.notify },
         { op: 'set', path: ['rules'], value: draft.rules },
         { op: 'set', path: ['mainAgent'], value: draft.mainAgent },
@@ -1655,6 +1670,17 @@ function AutoRetrySection({ t, form, describe }: { t: (key: string) => string; f
           disabled={disabled}
         />
         <ToggleRow
+          label={t('resourceRecovery')}
+          desc={t('resourceRecoveryDesc')}
+          checked={draft.resourceRecovery}
+          onChange={(resourceRecovery) => {
+            setDraft((current) => ({ ...current, resourceRecovery }))
+            setHasPendingDraft(true)
+            setSaveState('idle')
+          }}
+          disabled={disabled}
+        />
+        <ToggleRow
           label={t('notify')}
           desc={t('notifyDesc')}
           checked={draft.notify}
@@ -1697,6 +1723,17 @@ function AutoRetrySection({ t, form, describe }: { t: (key: string) => string; f
             setSaveState('idle')
           }}
           disabled={disabled}
+        />
+        <ToggleRow
+          label={t('resumeGoalOnRetry')}
+          desc={t('resumeGoalOnRetryDesc')}
+          checked={draft.mainAgent.resumeGoalOnRetry}
+          onChange={(resumeGoalOnRetry) => {
+            setDraft((current) => ({ ...current, mainAgent: { ...current.mainAgent, resumeGoalOnRetry } }))
+            setHasPendingDraft(true)
+            setSaveState('idle')
+          }}
+          disabled={disabled || !draft.mainAgent.autoContinue}
         />
         {draft.mainAgent.autoContinue ? (
           <div className="dshar-subfield">

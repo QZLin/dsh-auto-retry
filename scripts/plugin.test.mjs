@@ -3,7 +3,78 @@ import { mkdtempSync, readFileSync, readdirSync, rmdirSync, unlinkSync } from 'n
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { mock, test } from 'node:test'
-import { apply } from '../lib/index.js'
+import { apply, inject, recoverResourceStream, isResourceConflict } from '../lib/index.js'
+
+test('resource recovery: 400 and in-band 200 conflicts use detached progressive copies, capped at two', async () => {
+  for (const status of [400, 200]) {
+    const options = { messages: [{ id: 'stable', role: 'assistant', source: { replayState: { signature: 'old' } }, content: [{ type: 'reasoning', text: 'thought' }, { type: 'tool-call', id: 'call' }, { type: 'text', text: 'answer' }] }] }
+    const original = structuredClone(options)
+    const fail = { type: 'finish', reason: { kind: 'error', failure: { status, code: 'HTTP_4XX', message: '该话题由另一个上游资源创建' } } }
+    const copies = []
+    const output = []
+    const stream = async function* () { yield fail }
+    for await (const chunk of recoverResourceStream(options, stream, (copy) => { copies.push(copy); return stream() })) output.push(chunk)
+    assert.equal(copies.length, 2)
+    assert.equal(copies[0].messages[0].source.replayState, undefined)
+    assert.equal(copies[0].messages[0].content.length, 3)
+    assert.equal(copies[1].messages[0].content.length, 2)
+    assert.equal(copies[1].messages[0].content[0].id, 'call')
+    assert.deepEqual(options, original)
+    assert.equal(output.length, 1)
+    assert.equal(output[0].reason.failure.code, 'UPSTREAM_RESOURCE_CONFLICT')
+  }
+})
+
+test('resource recovery: output, abort and unrelated failure prohibit replay', async () => {
+  for (const prefix of [[], [{ type: 'text-delta', text: 'partial' }], [{ type: 'reasoning-delta', text: 'partial' }], [{ type: 'block-start' }]]) {
+    const signal = AbortSignal.abort()
+    const fail = { type: 'finish', reason: { kind: 'error', failure: { message: '该话题由另一个上游资源创建' } } }
+    const initial = async function* () { yield* prefix; yield fail }
+    let calls = 0
+    for await (const _ of recoverResourceStream({ signal, messages: [] }, initial, () => { calls++; return initial() })) {}
+    assert.equal(calls, 0)
+    if (prefix.length) {
+      for await (const _ of recoverResourceStream({ messages: [] }, initial, () => { calls++; return initial() })) {}
+      assert.equal(calls, 0)
+    }
+  }
+  assert.equal(isResourceConflict({ message: 'invalid argument', status: 400 }), false)
+  assert.equal(isResourceConflict({ message: 'stream closed', status: 200 }), false)
+})
+
+test('resource recovery: successful first replay emits only the replacement response', async () => {
+  const initial = async function* () { yield { type: 'finish', reason: { kind: 'error', failure: { message: 'Conversation was created by another upstream resource' } } } }
+  const success = [{ type: 'text-delta', text: 'ok' }, { type: 'finish', reason: { kind: 'stop' } }]
+  let calls = 0
+  const output = []
+  for await (const chunk of recoverResourceStream({ messages: [] }, initial, () => { calls++; return (async function* () { yield* success })() })) output.push(chunk)
+  assert.equal(calls, 1)
+  assert.deepEqual(output, success)
+})
+
+test('resource recovery middleware defaults off and recursive service calls share one budget', async () => {
+  for (const enabled of [false, true]) {
+    const fixture = createFixture(enabled ? { resourceRecovery: true } : {})
+    try {
+      const middleware = fixture.listeners.get('llm/stream')[0]
+      let calls = 0
+      const adapter = async function* () {
+        calls++
+        yield { type: 'finish', reason: { kind: 'error', failure: { message: '该话题由另一个上游资源创建' } } }
+      }
+      const llm = { stream: (options) => middleware(options, adapter) }
+      // Emulate Cordis service access: an undeclared injected service throws, even in a guard.
+      Object.defineProperty(fixture.ctx, 'llm', {
+        get() {
+          if (!inject.includes('llm')) throw new Error('cannot get property "llm" without inject')
+          return llm
+        },
+      })
+      for await (const _ of fixture.ctx.llm.stream({ messages: [] })) {}
+      assert.equal(calls, enabled ? 3 : 1)
+    } finally { await fixture.dispose() }
+  }
+})
 
 const DEFAULT_CONFIG = {
   enabled: true,
@@ -56,6 +127,7 @@ function createFixture(overrides = {}) {
     rules: overrides.rules ?? DEFAULT_CONFIG.rules.map((rule) => ({ ...rule })),
   }
   const ctx = {
+    get goals() { throw new Error('cannot get property "goals" without inject') },
     agents: {
       get: (id) => liveAgents.get(id),
       list: () => [...liveAgents.values()],
@@ -78,7 +150,11 @@ function createFixture(overrides = {}) {
       if (typeof cleanup === 'function') disposers.push(cleanup)
       return () => {}
     },
-    inject(_services, callback) {
+    inject(services, callback) {
+      if (services.includes('goals')) {
+        if (overrides.goals) callback({ goals: overrides.goals, effect: ctx.effect })
+        return
+      }
       callback({
         webServer: {
           register(route) {
@@ -92,6 +168,7 @@ function createFixture(overrides = {}) {
   apply(ctx, config)
 
   return {
+    ctx,
     config,
     listeners,
     warnings,
@@ -618,3 +695,48 @@ test('an explicitly empty rule list disables supplemental retries', { concurrenc
     }
   })
 })
+
+for (const scenario of ['disarmed', 'paused', 'off', 'changed', 'already-paused', 'throws', 'manual-pause']) {
+  test('Goal retry recovery: ' + scenario, { concurrency: false }, async () => {
+    await withFakeTimers(async () => {
+      let goal = { id: 'goal-test', revision: 1, phase: 'active', activation: 'armed' }
+      const resumed = []
+      const fixture = createFixture({
+        mainAgent: { continueDelayMs: 100, resumeGoalOnRetry: scenario !== 'off' },
+        goals: {
+          get: () => ({ ...goal }),
+          resume(agent, ref) {
+            resumed.push(ref)
+            assert.equal(agent.followups.length, 0)
+            if (scenario === 'throws') throw new Error('budget exhausted')
+            goal = { ...goal, phase: 'active', activation: 'armed' }
+          },
+        },
+      })
+      try {
+        const agent = createAgent('goal-retry-' + scenario)
+        fixture.liveAgents.set(agent.id, agent)
+        if (scenario === 'already-paused') goal.phase = 'paused'
+        agent.status = 'running'
+        for (const handler of fixture.listeners.get('agent/status')) handler({ agent, status: 'running' })
+        agent.status = 'idle'
+        goal = { ...goal, activation: 'disarmed' }
+        if (scenario === 'paused') goal = { ...goal, phase: 'paused', revision: 2 }
+        fixture.listeners.get('session/event')[0](agent.session, {
+          type: 'turn/end', data: { turn: 1, reason: { kind: 'error', error: { code: 'SERVER' } } },
+        })
+        if (scenario === 'changed') goal = { ...goal, revision: 3 }
+        if (scenario === 'manual-pause') {
+          goal = { ...goal, phase: 'paused', revision: 2 }
+          for (const handler of fixture.listeners.get('goal/changed')) handler({ agent, change: { operation: 'pause' } })
+        }
+        mock.timers.tick(100)
+        assert.equal(resumed.length, ['disarmed', 'paused', 'throws'].includes(scenario) ? 1 : 0)
+        assert.equal(agent.followups.length, 1)
+        if (resumed.length) assert.deepEqual(resumed[0], { id: goal.id, revision: scenario === 'paused' ? 2 : 1 })
+      } finally {
+        await fixture.dispose()
+      }
+    })
+  })
+}
