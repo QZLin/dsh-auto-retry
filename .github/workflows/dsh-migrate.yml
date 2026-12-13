@@ -1,14 +1,9 @@
-# Raises this bundle to each new dsh release and runs build, typecheck, test and a
-# boot check. The result arrives as a pull request; a failing check leaves a draft
-# one for the maintainer to repair. The Action consults no model, and it never
-# raises `engines.dsh` — a release the declared range does not admit gains an
-# `|| ^<release>` branch. Enable Settings → Actions → General → Allow GitHub
-# Actions to create and approve pull requests, or the pull request call fails
-# with HTTP 403. docs: https://github.com/QZLin/dsh-migrate-bot
-
 name: dsh-migrate
 
 on:
+  push:
+    paths:
+      - .github/workflows/dsh-migrate.yml
   workflow_dispatch:
 
 permissions:
@@ -18,5 +13,17 @@ permissions:
 
 jobs:
   dsh-migrate:
-    uses: QZLin/dsh-migrate-bot/.github/workflows/migrate.yml@v3
-    secrets: inherit
+    runs-on: ubuntu-latest
+    concurrency:
+      group: dsh-migrate-${{ github.repository }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - name: DSH Plugin Bump Bot
+        uses: QZLin/dsh-migrate-bot@v3
+        with:
+          config: |
+            target: latest
+            autoMerge: true
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
