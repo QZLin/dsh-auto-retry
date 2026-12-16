@@ -5,3 +5,4 @@
 {"kind":"event","at":"2026-12-16T18:41:25.516Z","event":{"type":"check.done","result":{"check":"web","outcome":"pass","fingerprint":"","detail":"dsh web: http://127.0.0.1:35287/?token=<redacted>\n"}}}
 {"kind":"event","at":"2026-12-16T18:41:25.534Z","event":{"type":"tree.inspected","changed":true,"files":3}}
 {"kind":"event","at":"2026-12-16T18:41:30.533Z","event":{"type":"proposal.published","proposal":{"branch":"dsh-migrate/proposal","headSha":"47fc70c3f06b866328b68debf13aefb9deec3fc9","issue":{"number":3,"url":"https://github.com/QZLin/dsh-auto-retry/issues/3"},"pullRequest":{"number":5,"url":"https://github.com/QZLin/dsh-auto-retry/pull/5"},"draft":false}}}
+{"kind":"event","at":"2026-12-16T18:41:35.052Z","event":{"type":"pull-request.closed","number":5,"merged":true}}
