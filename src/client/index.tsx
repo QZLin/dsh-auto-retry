@@ -1531,7 +1531,7 @@ function NotifyStack({ t, timer }: { t: (key: string) => string; timer: ClientCo
                     method: 'POST',
                     headers: { 'content-type': 'application/json' },
                     body: JSON.stringify({ sessionId: banner.sessionId, kind: banner.kind }),
-                  }).catch(() => {})
+                  }).catch(() => { })
                   setBanners((current) => current.filter((item) => item.id !== banner.id))
                 }}
               >{t('bannerStop')}</button> : null}

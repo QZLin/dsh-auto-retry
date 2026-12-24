@@ -5,6 +5,39 @@ import { join } from 'node:path'
 import { mock, test } from 'node:test'
 import { apply, inject, recoverResourceStream, isResourceConflict } from '../lib/index.js'
 
+test('retry notifications track outgoing models across switches, not previous replies or UI selection', async () => {
+  const fixture = createFixture()
+  try {
+    const frames = []
+    fixture.routes.find((route) => route.path === '/auto-retry/api/events').handler({}, {
+      writeHead() {}, write(frame) { if (frame.startsWith('data: ')) frames.push(JSON.parse(frame.slice(6))) }, on() {}, end() {},
+    })
+    const emit = fixture.listeners.get('session/event')[0]
+    const session = { id: 'model-switch' }
+    const retry = (provider, policyKey = 'auto-retry') => emit(session, { type: 'llm/retry', data: { provider, policyKey, turn: 1, retry: 1, maxRetries: 2 } })
+    emit(session, { type: 'assistant/message', data: { message: { source: { provider: 'old', model: 'A' } } } })
+    retry('new')
+    assert.equal(frames.at(-1).model, undefined)
+    emit(session, { type: 'request/context', data: { provider: 'new', model: 'B' } })
+    retry('new', 'built-in-policy')
+    assert.equal(frames.at(-1).model, 'B')
+    // A UI selection change does not describe the already dispatched request.
+    emit(session, { type: 'model/selection', data: { provider: 'new', model: 'C' } })
+    retry('new')
+    assert.equal(frames.at(-1).model, 'B')
+    const options = { sessionId: session.id, provider: 'new', model: 'C' }
+    for (const middleware of fixture.listeners.get('llm/stream')) middleware(options, () => (async function* () {})())
+    retry('new')
+    assert.equal(frames.at(-1).model, 'C')
+    assert.equal(frames[1].model, 'B') // Previously published notifications remain snapshots.
+    retry('different')
+    assert.equal(frames.at(-1).model, undefined)
+    const loaded = { id: 'loaded', requestContext: () => ({ provider: 'p', model: 'actual' }) }
+    emit(loaded, { type: 'llm/retry', data: { provider: 'p', policyKey: 'auto-retry' } })
+    assert.equal(frames.at(-1).model, 'actual')
+  } finally { await fixture.dispose() }
+})
+
 test('resource recovery: 400 and in-band 200 conflicts use detached progressive copies, capped at two', async () => {
   for (const status of [400, 200]) {
     const options = { messages: [{ id: 'stable', role: 'assistant', source: { replayState: { signature: 'old' } }, content: [{ type: 'reasoning', text: 'thought' }, { type: 'tool-call', id: 'call' }, { type: 'text', text: 'answer' }] }] }

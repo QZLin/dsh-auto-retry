@@ -19,7 +19,7 @@ mkdirSync(libDir, { recursive: true })
 const { version } = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
 const clientDefine = { '__DSHAR_VERSION__': JSON.stringify(version) }
 
-// ---------- host 半：打包本地模块，第三方依赖 external ----------
+//  host 半：打包本地模块，第三方依赖 external 
 await build({
   entryPoints: [join(root, 'src/index.ts')],
   outfile: join(libDir, 'index.js'),
@@ -32,7 +32,7 @@ await build({
   logLevel: 'info',
 })
 
-// ---------- client 半：打包为 dsh 浏览器模块 ----------
+//  client 半：打包为 dsh 浏览器模块 
 await build({
   entryPoints: [join(root, 'src/client/index.tsx')],
   outfile: join(libDir, 'client.js'),
