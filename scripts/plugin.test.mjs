@@ -5,6 +5,21 @@ import { join } from 'node:path'
 import { mock, test } from 'node:test'
 import { apply, inject, recoverResourceStream, isResourceConflict } from '../lib/index.js'
 
+test('client boot graph declares providers required for activation on dsh 0.4', () => {
+  const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+  const providers = manifest.dsh.client.inject
+  for (const provider of [
+    '@deepseek-ai/dsh-client-ui-slots',
+    '@deepseek-ai/dsh-client-ui-primitives',
+    '@deepseek-ai/dsh-client-locale',
+    '@deepseek-ai/dsh-client-ui-settings',
+  ]) assert.ok(providers.includes(provider), `missing client provider: ${provider}`)
+  const source = readFileSync(new URL('../src/client/index.tsx', import.meta.url), 'utf8')
+  assert.match(source, /export const inject = \['slots', 'locale', 'configForms'\]/)
+  assert.doesNotMatch(source, /timer=\{ctx\.timer\}/)
+  assert.match(source, /for \(const handle of pendingTimers\) clearTimeout\(handle\)/)
+})
+
 test('retry notifications track outgoing models across switches, not previous replies or UI selection', async () => {
   const fixture = createFixture()
   try {

@@ -1990,10 +1990,29 @@ function AutoRetrySection({ t, form, describe }: { t: (key: string) => string; f
 export const name = 'dsh-auto-retry'
 
 /** 插件所需的 cordis 服务。 */
-export const inject = ['slots', 'locale', 'configForms', 'timer']
+export const inject = ['slots', 'locale', 'configForms']
 
 /** 注册双语文案、设置板块和一次性样式。 */
 export function apply(ctx: ClientContext): void {
+  // 浏览器启动树不保证提供 Cordis timer；仅通知计时不应阻塞整个插件激活。
+  const pendingTimers = new Set<ReturnType<typeof setTimeout>>()
+  const timer: ClientContext['timer'] = {
+    timeout(callback, ms) {
+      const handle = setTimeout(() => {
+        pendingTimers.delete(handle)
+        callback()
+      }, ms)
+      pendingTimers.add(handle)
+      return () => {
+        clearTimeout(handle)
+        pendingTimers.delete(handle)
+      }
+    },
+  }
+  ctx.effect(() => () => {
+    for (const handle of pendingTimers) clearTimeout(handle)
+    pendingTimers.clear()
+  }, 'auto-retry: notification timers')
   const form = ctx.configForms.get('auto-retry')
   const describe = ctx.configForms.describe()
   const t = ctx.locale.bind(NS)
@@ -2032,7 +2051,7 @@ export function apply(ctx: ClientContext): void {
   )
 
   // 右上角实时通知：注册到 shell.overlay（官方 toast stack 席位），SSE 订阅 host 推送。
-  const Notify = () => <NotifyStack t={t} timer={ctx.timer} />
+  const Notify = () => <NotifyStack t={t} timer={timer} />
   ctx.effect(
     () =>
       ctx.slots.inject('shell.overlay', () =>
